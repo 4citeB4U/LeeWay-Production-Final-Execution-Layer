@@ -165,6 +165,8 @@ test('qualified fixture readback stages a handoff once; it does not deploy', asy
       originalVeritasReadbackVerified: true,
       originalReceiptAuthorityReadbackVerified: true,
       creatorReleaseGrantVerified: true,
+      sourceRepository: expected.sourceRepository,
+      candidateEvidenceReceiptSha256: expected.candidateEvidenceReceiptSha256,
       sourceCommitSha: expected.sourceCommitSha,
       veritasReceiptSha256: expected.veritasReceiptSha256,
       canonicalReceiptSha256: expected.canonicalReceiptSha256
@@ -184,4 +186,57 @@ test('qualified fixture readback stages a handoff once; it does not deploy', asy
   const persisted = inspectStore.getDecision(admitted.promotionKey);
   assert.equal(persisted.promotion_key, admitted.promotionKey);
   assert.equal(persisted.status, 'READY_FOR_PRODUCTION_FABRIC_REVIEW');
+});
+
+const originalReadback = expected => ({
+ ...expected,
+ originalVeritasReadbackVerified:true,
+ originalReceiptAuthorityReadbackVerified:true,
+ creatorReleaseGrantVerified:true
+});
+test('original authority readback must correlate every source and receipt identity', async t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'release-correlation-'));
+ t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const dbPath=path.join(dir,'gate.sqlite'), handoff=makeValidHandoff();
+ for(const [key,value] of [['sourceRepository','other/repository'],['candidateEvidenceReceiptSha256',sha('different-candidate')]]){
+  const result=await evaluateProductionPromotion(handoff,{dbPath,admissionProvider:{verifyOriginalCustody:async expected=>({...originalReadback(expected),[key]:value})}});
+  assert.equal(result.handoffAccepted,false,key);
+  assert.equal(result.promoted,false);
+  assert.ok(result.blockers.includes('ORIGINAL_AUTHORITY_READBACK_UNQUALIFIED'));
+ }
+});
+test('coercible digest and revision arrays are not valid source identities',async t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'release-typed-'));
+ t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const handoff=makeValidHandoff();let calls=0;
+ const provider={verifyOriginalCustody:async expected=>{calls++;return originalReadback(expected)}};
+ for(const patch of [{sourceCommitSha:[handoff.sourceCommitSha]},{candidateEvidenceReceiptSha256:[handoff.candidateEvidenceReceiptSha256]},{veritas:{...handoff.veritas,veritasReceiptSha256:[handoff.veritas.veritasReceiptSha256]}},{receiptAuthority:{...handoff.receiptAuthority,canonicalReceiptSha256:[handoff.receiptAuthority.canonicalReceiptSha256]}}]){
+  const result=await evaluateProductionPromotion({...handoff,...patch},{dbPath:path.join(dir,'gate.sqlite'),admissionProvider:provider});
+  assert.equal(result.promoted,false);
+  assert.notEqual(result.handoffAccepted,true);
+ }
+ assert.equal(calls,0);
+});
+test('missing or unavailable original authority holds only dependent release and preserves retry',async t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'release-recovery-'));
+ t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const dbPath=path.join(dir,'gate.sqlite'), handoff=makeValidHandoff();
+ const missing=await evaluateProductionPromotion(handoff,{dbPath});
+ assert.equal(missing.recovery.stage,'DIAGNOSE');
+ assert.equal(missing.recovery.scope,'DEPENDENT_RELEASE_ONLY');
+ const failed=await evaluateProductionPromotion(handoff,{dbPath,admissionProvider:{verifyOriginalCustody:async()=>{throw Error('fixture provider unavailable')}}});
+ assert.equal(failed.recovery.stage,'DIAGNOSE');
+ assert.ok(failed.blockers.includes('ORIGINAL_AUTHORITY_READBACK_UNAVAILABLE'));
+ assert.equal(failed.promoted,false);
+ assert.equal(fs.existsSync(dbPath),false);
+ const retry=await evaluateProductionPromotion(handoff,{dbPath,admissionProvider:{verifyOriginalCustody:async expected=>originalReadback(expected)}});
+ assert.equal(retry.handoffAccepted,true);
+ assert.equal(retry.promoted,false);
+});
+test('unqualified readback is a repair route, never a release grant',async()=>{
+ const result=await evaluateProductionPromotion(makeValidHandoff(),{admissionProvider:{verifyOriginalCustody:async expected=>({...originalReadback(expected),creatorReleaseGrantVerified:false})}});
+ assert.equal(result.recovery.stage,'REPAIR');
+ assert.equal(result.recovery.scope,'DEPENDENT_RELEASE_ONLY');
+ assert.equal(result.promoted,false);
+ assert.equal(result.handoffAccepted,false);
 });

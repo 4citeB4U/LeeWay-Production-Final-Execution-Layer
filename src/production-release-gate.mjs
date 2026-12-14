@@ -20,6 +20,8 @@ import { createHash } from 'node:crypto';
 import { enforceSovereignConstitution } from '../scripts/enforce-sovereign-colony-constitution.mjs';
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
+const isSha256 = value => typeof value === 'string' && SHA256_RE.test(value);
+const recovery = (stage, nextAction) => Object.freeze({scope:'DEPENDENT_RELEASE_ONLY',stage,nextAction});
 export const PRODUCTION_GATE_PERSISTENCE_MODE = 'DURABLE_SQLITE_WAL';
 
 export function openPromotionAuditWalStore(dbPath) {
@@ -95,7 +97,7 @@ export async function evaluateProductionPromotion(handoff = {}, { walStore, dbPa
   if (typeof handoff.sourceRepository !== 'string' || !handoff.sourceRepository.trim()) {
     blockers.push('SOURCE_REPOSITORY_REQUIRED');
   }
-  if (!/^[a-f0-9]{40}$/i.test(String(handoff.sourceCommitSha || ''))) {
+  if (!(typeof handoff.sourceCommitSha === 'string' && /^[a-f0-9]{40}$/i.test(handoff.sourceCommitSha))) {
     blockers.push('IMMUTABLE_40_CHAR_SOURCE_SHA_REQUIRED');
   }
 
@@ -105,16 +107,16 @@ export async function evaluateProductionPromotion(handoff = {}, { walStore, dbPa
     blockers.push('SELF_ISSUED_VERITAS_FORBIDDEN');
   }
   if (handoff.veritas?.qualified !== true ||
-      !SHA256_RE.test(String(handoff.veritas?.veritasReceiptSha256 || ''))) {
+      !isSha256(handoff.veritas?.veritasReceiptSha256)) {
     blockers.push('INDEPENDENT_VERITAS_QUALIFICATION_REQUIRED');
   }
 
   // 2. Two-Stage Receipt Ordering (CANDIDATE -> VERITAS -> QUALIFIED_CANONICAL)
-  if (!SHA256_RE.test(String(handoff.candidateEvidenceReceiptSha256 || ''))) {
+  if (!isSha256(handoff.candidateEvidenceReceiptSha256)) {
     blockers.push('CANDIDATE_EVIDENCE_RECEIPT_SHA256_REQUIRED');
   }
   if (handoff.receiptAuthority?.admitted !== true ||
-      !SHA256_RE.test(String(handoff.receiptAuthority?.canonicalReceiptSha256 || ''))) {
+      !isSha256(handoff.receiptAuthority?.canonicalReceiptSha256)) {
     blockers.push('CANONICAL_RECEIPT_AUTHORITY_REQUIRED');
   }
   if (handoff.learningLedger?.enforceOrderedLearning !== true) {
@@ -160,33 +162,41 @@ export async function evaluateProductionPromotion(handoff = {}, { walStore, dbPa
       handoffAccepted: false,
       status: 'HOLD_FOR_CANONICAL_ADMISSION',
       persistenceMode: PRODUCTION_GATE_PERSISTENCE_MODE,
-      blockers: ['ORIGINAL_AUTHORITY_READBACK_PROVIDER_UNBOUND']
+      blockers: ['ORIGINAL_AUTHORITY_READBACK_PROVIDER_UNBOUND'],
+      recovery: recovery('DIAGNOSE','Recover the original owner-bound Runtime custody provider and retry this release.')
     };
   }
+  const expected = Object.freeze({
+    sourceRepository: handoff.sourceRepository,
+    sourceCommitSha: handoff.sourceCommitSha,
+    veritasReceiptSha256: handoff.veritas.veritasReceiptSha256,
+    canonicalReceiptSha256: handoff.receiptAuthority.canonicalReceiptSha256,
+    candidateEvidenceReceiptSha256: handoff.candidateEvidenceReceiptSha256
+  });
   let admitted;
   try {
-    admitted = await admissionProvider.verifyOriginalCustody({
-      sourceRepository: handoff.sourceRepository,
-      sourceCommitSha: handoff.sourceCommitSha,
-      veritasReceiptSha256: handoff.veritas.veritasReceiptSha256,
-      canonicalReceiptSha256: handoff.receiptAuthority.canonicalReceiptSha256,
-      candidateEvidenceReceiptSha256: handoff.candidateEvidenceReceiptSha256
-    });
+    admitted = await admissionProvider.verifyOriginalCustody(expected);
   } catch {
-    admitted = null;
-  }
-  if (admitted?.originalVeritasReadbackVerified !== true ||
-      admitted?.originalReceiptAuthorityReadbackVerified !== true ||
-      admitted?.creatorReleaseGrantVerified !== true ||
-      admitted?.sourceCommitSha !== handoff.sourceCommitSha ||
-      admitted?.veritasReceiptSha256 !== handoff.veritas.veritasReceiptSha256 ||
-      admitted?.canonicalReceiptSha256 !== handoff.receiptAuthority.canonicalReceiptSha256) {
     return {
       promoted: false,
       handoffAccepted: false,
       status: 'HOLD_FOR_CANONICAL_ADMISSION',
       persistenceMode: PRODUCTION_GATE_PERSISTENCE_MODE,
-      blockers: ['ORIGINAL_AUTHORITY_READBACK_UNQUALIFIED']
+      blockers: ['ORIGINAL_AUTHORITY_READBACK_UNAVAILABLE'],
+      recovery: recovery('DIAGNOSE','Restore the existing authority provider, then repeat original custody readback.')
+    };
+  }
+  if (admitted?.originalVeritasReadbackVerified !== true ||
+      admitted?.originalReceiptAuthorityReadbackVerified !== true ||
+      admitted?.creatorReleaseGrantVerified !== true ||
+      Object.keys(expected).some(key => admitted?.[key] !== expected[key])) {
+    return {
+      promoted: false,
+      handoffAccepted: false,
+      status: 'HOLD_FOR_CANONICAL_ADMISSION',
+      persistenceMode: PRODUCTION_GATE_PERSISTENCE_MODE,
+      blockers: ['ORIGINAL_AUTHORITY_READBACK_UNQUALIFIED'],
+      recovery: recovery('REPAIR','Reconcile original independent verification, receipt custody and existing scoped release grant; retest this handoff.')
     };
   }
 
@@ -195,10 +205,10 @@ export async function evaluateProductionPromotion(handoff = {}, { walStore, dbPa
   // owns the distinct, owner-controlled DEPLOYMENT_AUTHORIZED/DEPLOYED_VERIFIED steps.
   const promotionKey = createHash('sha256')
     .update(JSON.stringify({
-      sourceRepository: handoff.sourceRepository,
-      sourceCommitSha: handoff.sourceCommitSha,
-      veritasReceiptSha256: handoff.veritas.veritasReceiptSha256,
-      canonicalReceiptSha256: handoff.receiptAuthority.canonicalReceiptSha256
+      sourceRepository: expected.sourceRepository,
+      sourceCommitSha: expected.sourceCommitSha,
+      veritasReceiptSha256: expected.veritasReceiptSha256,
+      canonicalReceiptSha256: expected.canonicalReceiptSha256
     }), 'utf8')
     .digest('hex');
 
@@ -207,9 +217,9 @@ export async function evaluateProductionPromotion(handoff = {}, { walStore, dbPa
   try {
     const reserved = store.reservePromotion({
       promotionKey,
-      sourceRepo: handoff.sourceRepository,
-      sourceCommit: handoff.sourceCommitSha,
-      veritasReceiptSha256: handoff.veritas.veritasReceiptSha256,
+      sourceRepo: expected.sourceRepository,
+      sourceCommit: expected.sourceCommitSha,
+      veritasReceiptSha256: expected.veritasReceiptSha256,
       status: 'READY_FOR_PRODUCTION_FABRIC_REVIEW'
     });
     if (!reserved.reserved) {
@@ -226,8 +236,8 @@ export async function evaluateProductionPromotion(handoff = {}, { walStore, dbPa
       status: 'READY_FOR_PRODUCTION_FABRIC_REVIEW',
       promotionKey,
       persistenceMode: PRODUCTION_GATE_PERSISTENCE_MODE,
-      sourceRepository: handoff.sourceRepository,
-      sourceCommitSha: handoff.sourceCommitSha,
+      sourceRepository: expected.sourceRepository,
+      sourceCommitSha: expected.sourceCommitSha,
       blockers: []
     };
   } finally {
